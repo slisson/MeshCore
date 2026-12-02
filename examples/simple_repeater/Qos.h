@@ -1,431 +1,186 @@
-#ifndef MESHCORE_SIMPLE_REPEATER_QOS_H
-#define MESHCORE_SIMPLE_REPEATER_QOS_H
+#pragma once
 
-#include <cstdint>
-#include <array>
-#include <mutex>
-#include <cmath>
-#include <limits>
-#include <vector>
-
+#include <stdint.h>
+#include <stddef.h>
 #include "Packet.h"
 
+/**
+ * Quality of service for the repeater: decides which received packets are forwarded when the
+ * mesh carries more traffic than the radio channel can take.
+ *
+ * Nothing is blocked by type. There is an airtime budget that refills at a fixed rate
+ * ("set qos.rate", in packets of QOS_REF_PACKET_LEN bytes per hour). Each kind of traffic has a
+ * share of it and saves what it does not use, up to a limit, so short bursts pass. What one kind
+ * leaves unused goes to the others.
+ *
+ * Inside a kind the budget is split between flows, so that one busy flow cannot use up the
+ * budget of the others:
+ *   - a channel (channel hash) for group messages and group data
+ *   - a conversation (the two node hashes, in either direction) for direct messages, requests,
+ *     responses and returned paths. A request and its reply draw from the same bucket.
+ *   - a node (public key) for adverts
+ *
+ * When budget is short, nearby traffic goes first. How near a flow is, is decided by its nearest
+ * participant heard during the last hours and not by the hops of the single packet: the reply
+ * from far away to a neighbour's request is local traffic. A channel that neighbours write in
+ * gets its budget back sooner than one that is only used far away. Inside a channel, where many
+ * nodes write, the messages from nearby go first.
+ *
+ * Packets sent with direct routing are never held back because of distance. This repeater is the
+ * only one that can forward them.
+ */
 
-float distributeBudget(
-    size_t numBuckets, 
-    float totalAmount, 
-    const float* capacity, 
-    float* weights, 
-    float* distributedAmount
-);
+// Length of the packet the budget is counted in, bytes on air
+#define QOS_REF_PACKET_LEN  60
 
-class SingleBudgetBucket {
-private:
-    float budget;
-    const float maxBudget;
+// Number of flows. Every flow takes 6 bytes of RAM, the channels always take 3 KB.
+#ifndef QOS_CONVERSATION_BITS
+  #define QOS_CONVERSATION_BITS  10    // 2^n flows for conversations, 8 to 16
+#endif
+#define QOS_CONVERSATION_FLOWS  (1 << QOS_CONVERSATION_BITS)
+#ifndef QOS_COMPANION_FLOWS
+  #define QOS_COMPANION_FLOWS  128     // adverts of companions
+#endif
+#ifndef QOS_NODE_FLOWS
+  #define QOS_NODE_FLOWS  512          // adverts of repeaters, rooms and sensors
+#endif
+
+namespace qos {
+
+// Hop count of a flow that nobody was heard on lately
+const uint8_t HOPS_UNKNOWN = 63;
+
+/**
+ * Share of a full bucket that a packet can use, the rest is left to nearer traffic:
+ * 0 hops 100 %, 1 hop 92 %, 5 hops 66 %, 10 hops 43 %, 20 hops 19 %.
+ * This is a hop limit that follows the load: the emptier a bucket, the nearer a packet has to be.
+ */
+float usableShare(uint8_t hops);
+
+/** A token bucket for a kind of traffic that has no flows. */
+class Bucket {
+  float _level;
+  const float _depth;
 public:
-    SingleBudgetBucket(float initialBudget, float maxBudget) : budget(initialBudget), maxBudget(maxBudget) {}
-    float replenish(float amount) {
-        if (amount <= 0.0f) return amount;
-        float added = std::min(amount, maxBudget - budget);
-        budget += added;
-        if (added > 0.0f) {
-            MESH_DEBUG_PRINTLN("SingleBudgetBucket::replenish(): replenished by %.6f, new budget %.6f", added, budget);
-        }
-        return amount - added;
-    }
-    float capacity() {
-        return maxBudget - budget;
-    }
-    float available() {
-        return budget;
-    }
-    void consume(float amount) {
-        budget = std::max(0.0f, budget - amount);
-    }
+  Bucket(float depth) : _level(depth), _depth(depth) { }
 
-    bool tryConsume(float amount, uint8_t hops) {
-        // Long distance messages leave some budget for short distance messages.
-        // This is effectively a dynamic hop limit that adjusts itself based on the current load.
-        // 0 Hops - 0%
-        // 1 Hop - 8%
-        // 2 Hops - 15%
-        // 3 Hops - 22%
-        // 4 Hops - 28%
-        // 5 Hops - 34%
-        // 10 Hops - 56%
-        // 15 Hops - 71%
-        // 18 Hops - 80%
-        // 27 Hops - 90%
-        float protectedBudget = std::min(maxBudget - 1.0f, maxBudget * (1.0f - powf(0.92f, hops)));
-
-        float previousBudget = budget;
-        if (budget < protectedBudget + amount) {
-            return false;
-        }
-        consume(amount);
-        MESH_DEBUG_PRINTLN("SingleBudgetBucket::tryConsume(): consumed %.6f budget, remaining %.6f", previousBudget - budget, budget);
-        return true;
-    }
+  float level() const { return _level; }
+  float deficit() const { return _depth - _level; }
+  void refill(float amount);
+  // hops: distance for the load dependent hop limit, 0 for none
+  bool tryConsume(float cost, uint8_t hops);
 };
 
-class HashBuckets {
-private:
-    static const size_t NUM_BUCKETS = 256;
-    float COMMON_MULTIPLIER = 5.0f; // number of concurrently active channels
-    const float maxBudget;
-    float buckets[NUM_BUCKETS];
-
-    // In addition to per-hash buckets, we also maintain a common bucket that all hashes draw from, to ensure that many small channels don't overload the mesh and prevent short distance message from getting through.
-    float commonBucket;
-
-    float forReplenish_weights[NUM_BUCKETS];
-    float forReplenish_capacities[NUM_BUCKETS];
-    float forReplenish_distributed[NUM_BUCKETS];
-
+/**
+ * Token buckets for the flows of one kind of traffic, and a pool that limits what all flows
+ * together can send in a burst.
+ */
+class FlowTable {
+  float* const _level;
+  uint8_t* const _near;   // hops of the nearest participant heard lately
+  uint8_t* const _tag;    // which flow the entry in _near belongs to, if several share the slot
+  const uint16_t _num;
+  const float _depth;
+  const float _pool_depth;
+  const bool _many_senders;
+  float _pool;
 public:
-    HashBuckets(float initalBudget, float maxBudget) : maxBudget(maxBudget) {
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            buckets[i] = initalBudget;
-        }
-        commonBucket = initalBudget * COMMON_MULTIPLIER;
-    }
+  /**
+   * \param many_senders  true if many nodes send in a flow (a channel): while the flow is short of
+   *                      budget, their packets go first that come from nearby. Otherwise all packets of
+   *                      a flow are as near as its nearest participant.
+   */
+  FlowTable(float* levels, uint8_t* nears, uint8_t* tags, uint16_t num, float depth, float pool_depth, bool many_senders);
 
-    float replenish(float amount) {
-        if (amount <= 0.0f) return amount;
+  uint16_t size() const { return _num; }
+  float level(uint16_t slot) const { return _level[slot]; }
+  float pool() const { return _pool; }
+  uint8_t nearestHops(uint16_t slot) const { return _near[slot]; }
 
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            forReplenish_weights[i] = 1.0f;
-            forReplenish_capacities[i] = maxBudget - buckets[i];
-        }
-        float remaining = distributeBudget(
-            NUM_BUCKETS, 
-            amount,
-            forReplenish_capacities,
-            forReplenish_weights,
-            forReplenish_distributed
-        );
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            buckets[i] = std::min(maxBudget, buckets[i] + forReplenish_distributed[i]);
-            if (forReplenish_distributed[i] > 0.0f) {
-                MESH_DEBUG_PRINTLN("HashBuckets::replenish(): bucket %02x replenished by %.6f, new budget %.6f", i, forReplenish_distributed[i], buckets[i]);
-            }
-        }
-        float consumedBudget = amount - remaining;
-        // The common bucket is used to give priority to high load local channels over low load channels from other regions.
-        // But if there is a local channel with constantly high loads (because of bots) it shouldn't beneift from this mechanism.
-        // Making the common bucket recover faster brings it back to 100% while there is still capacity in these high load channels.
-        commonBucket = std::min(maxBudget * COMMON_MULTIPLIER, commonBucket + consumedBudget * 1.1f);
-        return remaining;
-    }
+  /** How much the flows can take. */
+  float deficit() const;
 
-    float capacity() const {
-        float totalCapacity = 0.0f;
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            totalCapacity += maxBudget - buckets[i];
-        }
-        return totalCapacity;
-    }
+  /** Shares the amount between the flows that are not full, more of it for nearer flows. */
+  void refill(float amount);
 
-    float available() {
-        return commonBucket;
-    }
+  /**
+   * \param slot     the flow's bucket, below size()
+   * \param tag      tells flows apart that share a slot
+   * \param cost     airtime of the packet
+   * \param hops     hops the packet has travelled
+   * \param reserve  budget that has to remain after this packet (for the reply to a request)
+   */
+  bool tryConsume(uint16_t slot, uint8_t tag, float cost, uint8_t hops, float reserve = 0.0f);
 
-    float available(uint8_t hash) const {
-        return std::min(buckets[hash], commonBucket);
-    }
-
-    void consume(uint8_t hash, float amount) {
-        if (amount <= 0.0f) return;
-        buckets[(size_t) hash] = std::max(0.0f, buckets[hash] - amount);
-        commonBucket = std::max(0.0f, commonBucket - amount);
-    }
-
-    float protectedBudget(float max, uint8_t hops) const {
-        // Long distance messages leave some budget for short distance messages.
-        // This is effectively a dynamic hop limit that adjusts itself based on the current load.
-        return std::min(max - 1.0f, max * (1.0f - powf(0.92f, hops)));
-    }
-
-    bool tryConsume(uint8_t hash, float amount, uint8_t hops) {
-        if (buckets[hash] < protectedBudget(maxBudget, hops) + amount) {
-            return false;
-        }
-        if (commonBucket < protectedBudget(maxBudget * COMMON_MULTIPLIER, hops) + amount) {
-            return false;
-        }
-        consume(hash, amount);
-        MESH_DEBUG_PRINTLN("HashBuckets::tryConsume(): bucket %02x consumed %.6f budget, remaining %.6f", hash, amount, available(hash));
-        return true;
-    }
+  /** Lets the knowledge about near participants fade, called once per hour. */
+  void age();
 };
 
-
-class PublicKeyBuckets {
-private:
-    static const size_t NUM_BUCKETS = 1000;
-    const float maxBudget;
-    float buckets[NUM_BUCKETS];
-
-    float forReplenish_weights[NUM_BUCKETS];
-    float forReplenish_capacities[NUM_BUCKETS];
-    float forReplenish_distributed[NUM_BUCKETS];
-
-public:
-    PublicKeyBuckets(float initalBudget, float maxBudget) : maxBudget(maxBudget) {
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            buckets[i] = initalBudget;
-        }
-    }
-
-    float replenish(float amount) {
-        if (amount <= 0.0f) return amount;
-
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            forReplenish_weights[i] = 1.0f;
-            forReplenish_capacities[i] = maxBudget - buckets[i];
-        }
-        
-        float remaining = distributeBudget(
-            NUM_BUCKETS, 
-            amount,
-            forReplenish_capacities,
-            forReplenish_weights,
-            forReplenish_distributed
-        );
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            buckets[i] = std::min(maxBudget, buckets[i] + forReplenish_distributed[i]);
-        }
-        return remaining;
-    }
-
-    float capacity() const {
-        float totalCapacity = 0.0f;
-        for (size_t i = 0; i < NUM_BUCKETS; ++i) {
-            totalCapacity += maxBudget - buckets[i];
-        }
-        return totalCapacity;
-    }
-
-    float available(uint32_t hash) const {
-        return buckets[hash % NUM_BUCKETS];
-    }
-
-    void consume(uint32_t hash, float amount) {
-        if (amount <= 0.0f) return;
-        buckets[(size_t) hash % NUM_BUCKETS] = std::max(0.0f, buckets[hash % NUM_BUCKETS] - amount);
-    }
-
-    bool tryConsume(uint32_t hash, float amount, uint8_t hops) {
-        float previousBudget = available(hash);
-        if (previousBudget < amount) {
-            return false;
-        }
-        consume(hash, amount);
-        MESH_DEBUG_PRINTLN("PublicKeyBuckets::tryConsume(): bucket %02x consumed %.6f budget, remaining %.6f", hash % NUM_BUCKETS, amount, available(hash));
-        return true;
-    }
-};
-
+}  // namespace qos
 
 class Qos {
-private:
-    mesh::RTCClock* rtcClock;
-    uint32_t lastReplenish{0};
-    SingleBudgetBucket flood_ack{20.f, 20.f};
-    SingleBudgetBucket flood_path{20.f, 20.f};
-    HashBuckets flood_groupMessage{60.f, 60.f};
-    HashBuckets transportflood_groupMessage{60.f, 60.f};
-    HashBuckets flood_textMessage{30.f, 30.f};
-    PublicKeyBuckets flood_companionAdvert{3.f, 3.f};
-    PublicKeyBuckets flood_repeaterAdvert{1.f, 1.f};
-    SingleBudgetBucket flood_anonRequest{10.f, 30.f};
-    SingleBudgetBucket flood_request{10.f, 30.f};
-    SingleBudgetBucket flood_response{10.f, 50.f};
-    SingleBudgetBucket flood_other{10.f, 10.f};
-    SingleBudgetBucket direct_trace{50.f, 50.f};
-    SingleBudgetBucket direct_other{50.f, 50.f};
-    uint8_t publicKeyRandomOffset;
-    double packetsPerHour = 90.0;
-
-    float forReplenish_distributed[9];
-    float forReplenish_weights[9];
-    float forReplenish_capacities[9];
 public:
-    Qos(mesh::RTCClock* rtcClock) : rtcClock(rtcClock) {
-        // By picking random bytes of the public key the collisions will be different on each repeater and the advert has the chance to take a different route.
-        publicKeyRandomOffset = random() % (32 - 4); // public key is 32 bytes and we take 4 bytes
-    }
+  enum Kind : uint8_t {
+    DIRECT,         // direct routing, except traces
+    TRACE,
+    ACK,            // flood
+    CONVERSATION,   // flood: text message, request, anonymous request, response, returned path
+    CHANNEL,        // flood: group text and group data
+    ADVERT,         // flood
+    OTHER,          // flood: everything else
+    NUM_KINDS
+  };
 
-    void setPacketsPerHours(double value) {
-        packetsPerHour = value;
-    }
+private:
+  float _channel_levels[2][256];
+  uint8_t _channel_near[2][256], _channel_tag[2][256];
+  float _conversation_levels[QOS_CONVERSATION_FLOWS];
+  uint8_t _conversation_near[QOS_CONVERSATION_FLOWS], _conversation_tag[QOS_CONVERSATION_FLOWS];
+  float _companion_levels[QOS_COMPANION_FLOWS];
+  uint8_t _companion_near[QOS_COMPANION_FLOWS], _companion_tag[QOS_COMPANION_FLOWS];
+  float _node_levels[QOS_NODE_FLOWS];
+  uint8_t _node_near[QOS_NODE_FLOWS], _node_tag[QOS_NODE_FLOWS];
 
-    void replenish() {
-        uint32_t currentTimeSeconds = rtcClock->getCurrentTime();
-        uint32_t elapsedTime = currentTimeSeconds - lastReplenish;
-        if (elapsedTime <= 0 || elapsedTime > 60L * 60L) {
-            lastReplenish = currentTimeSeconds;
-            return;    
-        }
-        double secondsBetweenPackets = 60.0 * 60.0 / packetsPerHour;
-        float budget = ((double)elapsedTime) / secondsBetweenPackets;
-        MESH_DEBUG_PRINTLN("Qos::replenish(): rate %.1f, elapsed time %d seconds, replenishing budget by %.6f", packetsPerHour, elapsedTime, budget);
-        if (budget <= 0.5f) return; // float isn't precise enough for tiny increments
-        lastReplenish = currentTimeSeconds;
-        replenish(budget);
-    }
+  qos::Bucket _direct, _trace, _ack, _other;
+  qos::FlowTable _conversations;
+  qos::FlowTable _channels_scoped, _channels_unscoped;
+  qos::FlowTable _companion_adverts, _node_adverts;
 
-    void replenish(float amount) {
-        forReplenish_capacities[0] = flood_ack.capacity();
-        forReplenish_capacities[1] = flood_path.capacity();
-        forReplenish_capacities[2] = flood_groupMessage.capacity() + transportflood_groupMessage.capacity();
-        forReplenish_capacities[3] = flood_textMessage.capacity();
-        forReplenish_capacities[4] = flood_companionAdvert.capacity() + flood_repeaterAdvert.capacity();
-        forReplenish_capacities[5] = flood_anonRequest.capacity() + flood_request.capacity() + flood_response.capacity();
-        forReplenish_capacities[6] = flood_other.capacity();
-        forReplenish_capacities[7] = direct_trace.capacity();
-        forReplenish_capacities[8] = direct_other.capacity();
+  float _packets_per_hour;
+  uint32_t _last_replenish;   // millis
+  uint32_t _since_aging;      // millis
+  bool _started;
+  uint8_t _key_offset;
+  uint32_t _seen[NUM_KINDS], _forwarded[NUM_KINDS];
 
-        forReplenish_weights[0] = 5.0f; // flood_ack
-        forReplenish_weights[1] = 5.0f; // flood_path
-        forReplenish_weights[2] = 50.0f; // flood_groupMessage + transportflood_groupMessage
-        forReplenish_weights[3] = 25.0f; // flood_textMessage
-        forReplenish_weights[4] = 5.0f; // flood_companionAdvert + flood_repeaterAdvert
-        forReplenish_weights[5] = 5.0f; // flood_anonRequest + flood_request + flood_response
-        forReplenish_weights[6] = 5.0f; // flood_other
-        forReplenish_weights[7] = 1.0f; // direct_trace
-        forReplenish_weights[8] = 10.0f; // direct_other
+  bool decide(const mesh::Packet* packet, float cost, Kind& kind);
 
-        distributeBudget(
-            9,
-            amount,
-            forReplenish_capacities,
-            forReplenish_weights,
-            forReplenish_distributed
-        );
-        
-        flood_ack.replenish(forReplenish_distributed[0]);
-        flood_path.replenish(forReplenish_distributed[1]);
-        float budgetForGroupMessages = forReplenish_distributed[2];
-        flood_textMessage.replenish(forReplenish_distributed[3]);
-        float budgetForAdvertsMessages = forReplenish_distributed[4];
-        float budgetForRepeaterManagementMessages = forReplenish_distributed[5];
-        flood_other.replenish(forReplenish_distributed[6]);
-        direct_trace.replenish(forReplenish_distributed[7]);
-        direct_other.replenish(forReplenish_distributed[8]);
+public:
+  Qos();
 
-        // One bucket for all group messages that is then distributed between scoped and unscoped messages.
-        forReplenish_capacities[0] = flood_groupMessage.capacity();
-        forReplenish_capacities[1] = transportflood_groupMessage.capacity();
-        forReplenish_weights[0] = 1.0f;
-        forReplenish_weights[1] = 1.0f;
-        distributeBudget(
-            2,
-            budgetForGroupMessages,
-            forReplenish_capacities,
-            forReplenish_weights,
-            forReplenish_distributed
-        );
-        flood_groupMessage.replenish(forReplenish_distributed[0]);
-        transportflood_groupMessage.replenish(forReplenish_distributed[1]);
+  /** Average number of forwarded packets per hour, 0 switches the filter off. */
+  void setPacketsPerHour(float value) { _packets_per_hour = value; }
 
-        // One bucket for all advert messages that is then distributed between companion and repeater adverts.
-        forReplenish_capacities[0] = flood_companionAdvert.capacity();
-        forReplenish_capacities[1] = flood_repeaterAdvert.capacity();
-        forReplenish_weights[0] = 1.0f;
-        forReplenish_weights[1] = 1.0f;
-        distributeBudget(
-            2,
-            budgetForAdvertsMessages,
-            forReplenish_capacities,
-            forReplenish_weights,
-            forReplenish_distributed
-        );
-        flood_companionAdvert.replenish(forReplenish_distributed[0]);
-        flood_repeaterAdvert.replenish(forReplenish_distributed[1]);
+  /**
+   * Repeaters with different seeds put different nodes into the same advert bucket. An advert that
+   * loses against a busier node here, has a free bucket on the next repeater.
+   */
+  void setSeed(uint8_t seed) { _key_offset = seed % (PUB_KEY_SIZE - 4); }
 
-        // One bucket for all repeater management messages that is then distributed between anon requests, requests and responses.
-        forReplenish_capacities[0] = flood_anonRequest.capacity();
-        forReplenish_capacities[1] = flood_request.capacity();
-        forReplenish_capacities[2] = flood_response.capacity();
-        forReplenish_weights[0] = 2.0f;
-        forReplenish_weights[1] = 3.0f;
-        forReplenish_weights[2] = 5.0f;
-        distributeBudget(
-            3,
-            budgetForRepeaterManagementMessages,
-            forReplenish_capacities,
-            forReplenish_weights,
-            forReplenish_distributed
-        );
-        flood_anonRequest.replenish(forReplenish_distributed[0]);
-        flood_request.replenish(forReplenish_distributed[1]);
-        flood_response.replenish(forReplenish_distributed[2]);
+  /**
+   * \param packet      a received packet that the repeater would forward
+   * \param cost        airtime of the packet as it would be sent, in airtimes of a packet of QOS_REF_PACKET_LEN bytes
+   * \param now_millis  a clock that never jumps
+   * \returns  true if the packet should be forwarded
+   */
+  bool tryConsume(const mesh::Packet* packet, float cost, uint32_t now_millis);
 
-        MESH_DEBUG_PRINTLN("Qos::replenish(): current budgets:");
-        MESH_DEBUG_PRINTLN(" flood_ack              = %.6f", flood_ack.available());
-        MESH_DEBUG_PRINTLN(" flood_path             = %.6f", flood_path.available());
-        MESH_DEBUG_PRINTLN(" flood_groupMessage     = %.6f", flood_groupMessage.available());
-        MESH_DEBUG_PRINTLN(" tflood_groupMessage    = %.6f", transportflood_groupMessage.available());
-        MESH_DEBUG_PRINTLN(" flood_textMessage      = %.6f", flood_textMessage.available());
-        MESH_DEBUG_PRINTLN(" flood_anonRequest      = %.6f", flood_anonRequest.available());
-        MESH_DEBUG_PRINTLN(" flood_request          = %.6f", flood_request.available());
-        MESH_DEBUG_PRINTLN(" flood_response         = %.6f", flood_response.available());
-        MESH_DEBUG_PRINTLN(" flood_other            = %.6f", flood_other.available());
-        MESH_DEBUG_PRINTLN(" flood_companionAdvert ~= %.6f", flood_companionAdvert.capacity());
-        MESH_DEBUG_PRINTLN(" flood_repeaterAdvert  ~= %.6f", flood_repeaterAdvert.capacity());
-        MESH_DEBUG_PRINTLN(" direct_trace           = %.6f", direct_trace.available());
-        MESH_DEBUG_PRINTLN(" direct_other           = %.6f", direct_other.available());
+  /** Adds budget, shared between the kinds of traffic by their weights. */
+  void replenish(float amount);
 
-    }
-
-    bool tryConsume(const mesh::Packet *packet) {
-        if (packetsPerHour <= 0.0) return true; // disabled
-        replenish();
-        if (packet->isRouteFlood()) {
-            switch (packet->getPayloadType()) {
-                case PAYLOAD_TYPE_GRP_TXT:
-                    if (packet->hasTransportCodes()) {
-                        return flood_groupMessage.tryConsume(packet->payload[0], 1.0f, packet->path_len);
-                    } else {
-                        return transportflood_groupMessage.tryConsume(packet->payload[0], 1.0f, packet->path_len);
-                    }
-                case PAYLOAD_TYPE_RESPONSE:
-                    return flood_response.tryConsume(1.0f, packet->path_len);
-                case PAYLOAD_TYPE_REQ:
-                    return flood_request.tryConsume(1.0f, packet->path_len);
-                case PAYLOAD_TYPE_ADVERT:
-                    if (packet->payload_len > 100) {
-                        uint32_t publicKeyHash = packet->payload[publicKeyRandomOffset] | (packet->payload[publicKeyRandomOffset + 1] << 8) | (packet->payload[publicKeyRandomOffset + 2] << 16) | (packet->payload[publicKeyRandomOffset + 3] << 24);
-                        uint8_t flags = packet->payload[100];
-                        bool isCompanion = (flags & 0xf) == 1;
-                        if (isCompanion) {
-                            return flood_companionAdvert.tryConsume(publicKeyHash, 1.0f, packet->path_len);
-                        } else {
-                            return flood_repeaterAdvert.tryConsume(publicKeyHash, 1.0f, packet->path_len);
-                        }
-                    }
-                case PAYLOAD_TYPE_TXT_MSG:
-                    return flood_textMessage.tryConsume(packet->payload[1], 1.0f, packet->path_len);    
-                case PAYLOAD_TYPE_PATH:
-                    return flood_path.tryConsume(1.0f, packet->path_len);   
-                case PAYLOAD_TYPE_ANON_REQ:
-                    return flood_anonRequest.tryConsume(1.0f, packet->path_len);
-                case PAYLOAD_TYPE_ACK:
-                    return flood_ack.tryConsume(1.0f, packet->path_len);
-                default:
-                    return flood_other.tryConsume(1.0f, packet->path_len);
-            }
-        } else {
-            switch (packet->getPayloadType()) {
-                case PAYLOAD_TYPE_TRACE:
-                    return direct_trace.tryConsume(1.0f, packet->path_len);
-                default:
-                    return direct_other.tryConsume(1.0f, packet->path_len);
-            }
-        }
-    }
+  uint32_t getNumSeen(Kind kind) const { return _seen[kind]; }
+  uint32_t getNumForwarded(Kind kind) const { return _forwarded[kind]; }
+  void resetStats();
+  /** Forwarded/seen packets per kind of traffic, as text for the CLI (at most 130 characters). */
+  void formatStats(char* dest) const;
 };
-
-#endif // MESHCORE_SIMPLE_REPEATER_QOS_H

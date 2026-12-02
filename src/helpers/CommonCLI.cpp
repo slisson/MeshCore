@@ -577,8 +577,8 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
     } else {
       strcpy(reply, "Error, max 64");
     }
-  } else if (memcmp(config, "qos.rate", 8) == 0) {
-    uint16_t m = atoi(&config[8]);
+  } else if (memcmp(config, "qos.rate ", 9) == 0) {
+    int m = atoi(&config[9]);
     if (0 <= m && m <= 360) {
       _prefs->qos_packets_per_hour = m;
       savePrefs();
@@ -745,6 +745,10 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
     sprintf(reply, "> %d", (uint32_t)_prefs->flood_max);
   } else if (memcmp(config, "qos.rate", 8) == 0) {
     sprintf(reply, "> %d", (uint32_t)_prefs->qos_packets_per_hour);
+  } else if (memcmp(config, "qos.stats", 9) == 0) {
+    reply[0] = '>';
+    reply[1] = ' ';
+    _callbacks->formatQosStatsReply(&reply[2]);
   } else if (memcmp(config, "owner.info", 10) == 0) {
     auto start = reply;
     *reply++ = '>';

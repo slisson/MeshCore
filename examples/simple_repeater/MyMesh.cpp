@@ -457,13 +457,21 @@ bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   }
 
   // QoS
-  qos.setPacketsPerHours(_prefs.qos_packets_per_hour);
-  if (!qos.tryConsume(packet)) {
+  qos.setPacketsPerHour(_prefs.qos_packets_per_hour);
+  if (!qos.tryConsume(packet, getQosCost(packet), _ms->getMillis())) {
     MESH_DEBUG_PRINTLN("allowPacketForward: QoS rate limit exceeded for packet type %d", packet->getPayloadType());
     return false;
   }
 
   return true;
+}
+
+float MyMesh::getQosCost(const mesh::Packet *packet) const {
+  int len = packet->getRawLength();
+  if (packet->isRouteFlood()) len += packet->getPathHashSize();   // this node's hash gets appended to the path
+  uint32_t reference = _radio->getEstAirtimeFor(QOS_REF_PACKET_LEN);
+  if (reference == 0) return 1.0f;
+  return (float)_radio->getEstAirtimeFor(len) / (float)reference;
 }
 
 const char *MyMesh::getLogDateTime() {
@@ -874,8 +882,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
       _cli(board, rtc, sensors, region_map, acl, &_prefs, this),
       telemetry(MAX_PACKET_PAYLOAD - 4),
       discover_limiter(4, 120),  // max 4 every 2 minutes
-      anon_limiter(4, 180),   // max 4 every 3 minutes
-      qos(&rtc)
+      anon_limiter(4, 180)   // max 4 every 3 minutes
 #if defined(WITH_RS232_BRIDGE)
       , bridge(&_prefs, WITH_RS232_BRIDGE, _mgr, &rtc)
 #endif
@@ -958,6 +965,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   _fs = fs;
   // load persisted prefs
   _cli.loadPrefs(_fs);
+  qos.setSeed(self_id.pub_key[PUB_KEY_SIZE - 1]);
   acl.load(_fs, self_id);
   // TODO: key_store.begin();
   region_map.load(_fs);
@@ -1200,9 +1208,14 @@ void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
   store.save("_main", new_id);
 }
 
+void MyMesh::formatQosStatsReply(char *reply) {
+  qos.formatStats(reply);
+}
+
 void MyMesh::clearStats() {
   radio_driver.resetStats();
   resetStats();
+  qos.resetStats();
   ((SimpleMeshTables *)getTables())->resetStats();
 }
 
